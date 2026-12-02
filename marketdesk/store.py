@@ -51,6 +51,7 @@ CREATE TABLE consultations(
     card_issued INTEGER NOT NULL,
     card_generation INTEGER NOT NULL DEFAULT 1,
     state TEXT NOT NULL CHECK(state IN ('open','claimed','discarded')),
+    clue_hash TEXT,
     created INTEGER NOT NULL,
     claimed_by TEXT REFERENCES people(code),
     claimed_at INTEGER
@@ -65,6 +66,33 @@ CREATE TABLE card_updates(
     PRIMARY KEY(consultation,generation),
     UNIQUE(operator,request)
 );
+CREATE TABLE reissues(
+    code TEXT PRIMARY KEY,
+    consultation TEXT NOT NULL REFERENCES consultations(code),
+    applicant TEXT NOT NULL REFERENCES people(code),
+    booth TEXT NOT NULL REFERENCES offices(code),
+    area TEXT NOT NULL,
+    card_generation INTEGER NOT NULL,
+    replaced_card_hash TEXT,
+    state TEXT NOT NULL CHECK(state IN (
+        'awaiting_booth','awaiting_review','issued','superseded','withdrawn','expired')),
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    booth_checked_at INTEGER,
+    booth_checker TEXT REFERENCES people(code),
+    reviewed_at INTEGER,
+    reviewer TEXT REFERENCES people(code),
+    review_office TEXT REFERENCES offices(code),
+    issued_at INTEGER,
+    collected_at INTEGER,
+    ended INTEGER,
+    reason TEXT
+);
+CREATE UNIQUE INDEX reissue_open_per_resident ON reissues(consultation,applicant)
+    WHERE state IN ('awaiting_booth','awaiting_review');
+CREATE INDEX reissue_booth_pending ON reissues(booth,state,code);
+CREATE INDEX reissue_review_pending ON reissues(area,state,code);
+CREATE INDEX reissue_applicant ON reissues(applicant,code);
 CREATE INDEX consult_booth_idx ON consultations(booth,code);
 CREATE TABLE cases(
     code TEXT PRIMARY KEY REFERENCES consultations(code),
@@ -177,6 +205,36 @@ CREATE TRIGGER immutable_audit_delete BEFORE DELETE ON audit
 BEGIN SELECT RAISE(ABORT,'immutable'); END;
 """
 
+MIGRATION_V2 = """
+CREATE TABLE reissues(
+    code TEXT PRIMARY KEY,
+    consultation TEXT NOT NULL REFERENCES consultations(code),
+    applicant TEXT NOT NULL REFERENCES people(code),
+    booth TEXT NOT NULL REFERENCES offices(code),
+    area TEXT NOT NULL,
+    card_generation INTEGER NOT NULL,
+    replaced_card_hash TEXT,
+    state TEXT NOT NULL CHECK(state IN (
+        'awaiting_booth','awaiting_review','issued','superseded','withdrawn','expired')),
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    booth_checked_at INTEGER,
+    booth_checker TEXT REFERENCES people(code),
+    reviewed_at INTEGER,
+    reviewer TEXT REFERENCES people(code),
+    review_office TEXT REFERENCES offices(code),
+    issued_at INTEGER,
+    collected_at INTEGER,
+    ended INTEGER,
+    reason TEXT
+);
+CREATE UNIQUE INDEX reissue_open_per_resident ON reissues(consultation,applicant)
+    WHERE state IN ('awaiting_booth','awaiting_review');
+CREATE INDEX reissue_booth_pending ON reissues(booth,state,code);
+CREATE INDEX reissue_review_pending ON reissues(area,state,code);
+CREATE INDEX reissue_applicant ON reissues(applicant,code);
+"""
+
 
 class Store:
     """初始化及打开 SQLite，失败时回收未提交的写入。"""
@@ -199,7 +257,20 @@ class Store:
             db.execute("PRAGMA journal_mode = WAL")
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 2:
+                db.commit()
+                return
             if version == 1:
+                db.execute("ALTER TABLE consultations ADD COLUMN clue_hash TEXT")
+                statement = ""
+                for line in MIGRATION_V2.splitlines(keepends=True):
+                    statement += line
+                    if sqlite3.complete_statement(statement):
+                        db.execute(statement)
+                        statement = ""
+                if statement.strip():
+                    raise RuntimeError("迁移结构不完整")
+                db.execute("PRAGMA user_version = 2")
                 db.commit()
                 return
             if version != 0:
@@ -212,7 +283,7 @@ class Store:
                     statement = ""
             if statement.strip():
                 raise RuntimeError("数据库结构不完整")
-            db.execute("PRAGMA user_version = 1")
+            db.execute("PRAGMA user_version = 2")
             db.commit()
         finally:
             db.close()
@@ -221,7 +292,7 @@ class Store:
     def transaction(self, *, write=False):
         db = self.connect()
         try:
-            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            if db.execute("PRAGMA user_version").fetchone()[0] != 2:
                 raise RuntimeError("数据库尚未初始化")
             if not write:
                 db.execute("PRAGMA query_only = ON")

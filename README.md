@@ -32,7 +32,8 @@ python3 -m marketdesk serve
 
 运行 `python3 -m marketdesk.terminal --help` 查看终端操作。每人以独占会话文件登录，口令由交互终端输入，不用命令行传递。登记成功后的作业可用 `call` 传递 JSON 文件或标准输入。
 
-- 接访员使用 `print-card` 将认领卡写入新的独占文件。卡值不显示在标准输出。居民用 `claim-card` 认领。更正未认领咨询时可以带原卡使用 `replace-card`，原卡随即失效。
+- 接访员使用 `print-card` 将认领卡写入新的独占文件。卡值不显示在标准输出。出卡时可带 `--clue` 指向居民独立保管的线索文件，服务只存线索的键控摘要，不存、不回显原文；未留线索的匿名咨询日后不能办理补领。居民用 `claim-card` 认领。更正未认领咨询时可以带原卡使用 `replace-card`，原卡随即失效。
+- 丢失纸卡且咨询尚未认领时，居民用 `request-reissue` 凭咨询编号与本人线索申请补领；再由原摊位经办人 `confirm-reissue-booth` 核对原咨询、同服务片区另一机构经办人 `confirm-reissue-review` 独立复核后才出卡。两方核对的是同一补领申请、同一居民和同一原卡代次，任一方都不能代签。补发卡只能由申请人用 `collect-reissue-card` 领取到独占文件。居民可用 `view-reissue`、`list-reissues` 查看本人结果，用 `withdraw-reissue` 撤回；摊位和复核窗口分别用 `booth-reissue-queue`、`review-reissue-queue` 看到各自需要核对的事实。
 - `mark-material` 在本机读取材料并计算 SHA-256，服务器所需字段只有摘要。原件应由提交者或核验人按线下协议保管。
 - `save-evidence` 将签章或审计片段保存到独占文件，可由登记方使用原签章配置执行 `verify` 或 `verify-export`。
 - 结束终端操作可用 `logout`，还可重新核验口令或更改自己的口令。会话有效期一小时，关键操作要求本会话在最近四分钟内再次核验口令。
@@ -40,6 +41,8 @@ python3 -m marketdesk serve
 ## 业务生命周期
 
 咨询卡有效七天，须与已登录居民身份一起使用。认领转成正式核验申请，使用过的卡无法被其他居民再次认领。已认领后，原接访员的咨询清单仅显示类别和状态。应用不保存身份证号、家庭住址或材料原文。
+
+补领面向尚未认领的咨询，登记端不记问事人姓名。出卡时居民可自愿留下一条独立保管的核对线索，服务仅保留与服务密钥、咨询编号绑定的键控摘要，线索原文不入库、不回显、不出现在摊位清单。补领申请由本人用重新核验过的账号提交并通过线索核对，随后必须经过原摊位经办人对原咨询的第一核对、以及同服务片区另一机构经办人的独立复核；两环节绑定同一补领申请、居民与原卡代次，原摊位与复核机构互不代签。补领等待期内原卡仍可正常匿名认领：原卡先成功时在办补领随即失效且不向申请人透露认领人；补领先出卡时原卡代次与同代次的其他补领请求立即失效，新卡只许申请人认领。撤回或超时的补领不影响仍有效的原卡，`clean` 会把超时申请转为终态。同一办理动作的重试沿用原请求编号，不会产生第二份有效卡。
 
 材料类别包括住户 `household`、地点 `site`、图纸 `drawing` 和安全材料 `safety`。合成原址加层 `extension` 需要住户、图纸和安全材料，原址重建 `rebuild` 需要住户、地点和安全材料，另行选址 `relocation` 需要住户、地点和图纸。授权最长 48 小时。核验员只有打开有效授权后才能提交结论，不能代居民转交本人的范围。居民可在结论形成前撤回，核验员也可退回未完成授权。
 
@@ -51,11 +54,15 @@ python3 -m marketdesk serve
 
 | 业务操作 | 正文字段 |
 | --- | --- |
-| `record-consultation` | `code`、`topic` |
+| `record-consultation` | `code`、`topic`，可选 `clue` |
 | `revise-consultation` | `consultation`、`topic`、`previous_card` |
 | `view-consultation`、`discard-consultation` | `consultation` |
 | `list-consultations` | 可选 `state`、`after`、`limit` |
 | `claim-consultation` | `consultation`、`claim_card` |
+| `request-reissue` | `reissue`、`consultation`、`clue` |
+| `confirm-reissue-booth`、`confirm-reissue-review`、`withdraw-reissue`、`view-reissue` | `reissue` |
+| `list-reissues`、`booth-reissue-queue`、`review-reissue-queue` | 可选 `after`、`limit`、`state` |
+| `collect-reissue-card` | `reissue` |
 | `attach-material` | `case`、`version`、`category`、`digest` |
 | `grant-review` | `case`、`version`、`category`、`reviewer`、`permission`、`expires` |
 | `revoke-review`、`open-review` | `permission` |

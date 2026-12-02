@@ -41,7 +41,9 @@ class Scenario(unittest.TestCase):
         ])
         members = [
             ("resident-beta", "resident", None),
+            ("resident-gamma", "resident", None),
             ("second-clerk", "stall", "demo-stall"),
+            ("counter-clerk", "stall", "second-stall"),
             ("backup-drawing", "design_reader", "demo-drawing"),
             ("neighbor-drawing", "design_reader", "neighbor-stall"),
             ("neighbor-audit", "auditor", "neighbor-stall"),

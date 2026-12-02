@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 import time
 
-from . import audit, certificates, consultations, export, identity, integrity, materials, registry_report, review, timeline, views, workload
+from . import audit, certificates, consultations, export, identity, integrity, materials, registry_report, reissues, review, timeline, views, workload
 from .contracts import canonical, fields, fingerprint, identifier, integer, refuse, stale, unauthenticated
 
 
@@ -29,6 +29,15 @@ ACTIONS = {
     "view-consultation": Action(consultations.visible, False),
     "list-consultations": Action(consultations.queue, False),
     "claim-consultation": Action(consultations.claim, True, True),
+    "request-reissue": Action(reissues.request_reissue, True, True, key=True),
+    "confirm-reissue-booth": Action(reissues.confirm_booth, True, True),
+    "confirm-reissue-review": Action(reissues.confirm_review, True, True, key=True),
+    "collect-reissue-card": Action(reissues.collect, True, True, key=True),
+    "withdraw-reissue": Action(reissues.withdraw, True, True),
+    "view-reissue": Action(reissues.resident_view, True),
+    "list-reissues": Action(reissues.resident_list, True),
+    "booth-reissue-queue": Action(reissues.booth_queue, True),
+    "review-reissue-queue": Action(reissues.review_queue, True),
     "attach-material": Action(materials.attach, True, True),
     "close-case": Action(materials.dispose, True, True),
     "reopen-case": Action(materials.reopen, True, True),
@@ -79,7 +88,9 @@ class Desk:
             who = identity.resolve(db, now, token)
             if not action.replay:
                 return self.apply(action, db, who, now, body, request_id)
-            wanted = fingerprint({"action": name, "body": body})
+            safe_body = reissues.redact_body(self.master, body.get("consultation", ""), body) \
+                if name == "request-reissue" else body
+            wanted = fingerprint({"action": name, "body": safe_body})
             older = db.execute("SELECT * FROM requests WHERE person=? AND request=?", (who.code, request_id)).fetchone()
             if older:
                 if older["digest"] != wanted:
@@ -143,9 +154,10 @@ class Desk:
     def clean(self):
         with self.store.transaction(write=True) as db:
             now = self.at()
+            expired_reissues = reissues.sweep(db, now)
             return identity.clean(db, now) | {"expired_permissions": materials.withdraw_matching(
                 db, now, "expires<=?", (now,), "expired",
-            )}
+            ), "expired_reissues": expired_reissues}
 
     def inspect(self):
         with self.store.transaction() as db:

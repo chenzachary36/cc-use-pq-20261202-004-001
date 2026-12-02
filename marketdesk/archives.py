@@ -47,7 +47,7 @@ def check(path, key):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
-        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+        if db.execute("PRAGMA user_version").fetchone()[0] != 2:
             refuse("archive_version", "不支持的副本版本")
         report = integrity.inspect(db, key)
     end = path.stat(follow_symlinks=False)

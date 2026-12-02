@@ -3,7 +3,7 @@
 import base64
 import hmac
 
-from . import audit, identity
+from . import audit, identity, reissues
 from .contracts import SERVICE_KINDS, choose, fields, forbidden, identifier, missing, secret, stale
 
 CARD_LIFETIME = 7 * 86_400
@@ -27,12 +27,13 @@ def exclusive_booth(who, row):
 
 
 def record(db, who, now, data, key):
-    fields(data, ("code", "topic"))
+    fields(data, ("code", "topic"), ("clue",))
     if who.role != "stall":
         forbidden()
     identity.require_fresh(db, who, now)
     cid = identifier(data["code"], "咨询编号")
     topic = choose(data["topic"], SERVICE_KINDS, "业务")
+    clue = reissues.clue_text(data["clue"]) if "clue" in data else None
     old = db.execute("SELECT * FROM consultations WHERE code=?", (cid,)).fetchone()
     if old:
         exclusive_booth(who, old)
@@ -41,11 +42,13 @@ def record(db, who, now, data, key):
         return issue_result(old, key)
     text = card_for(key, cid, 1)
     db.execute(
-        """INSERT INTO consultations(code,booth,creator,topic,card_hash,card_until,card_issued,state,created)
-           VALUES(?,?,?,?,?,?,?,'open',?)""",
-        (cid, who.office, who.code, topic, identity.hash_token(text), now + CARD_LIFETIME, now, now),
+        """INSERT INTO consultations(code,booth,creator,topic,card_hash,card_until,card_issued,state,created,clue_hash)
+           VALUES(?,?,?,?,?,?,?,'open',?,?)""",
+        (cid, who.office, who.code, topic, identity.hash_token(text), now + CARD_LIFETIME, now, now,
+         reissues.clue_hash(key, cid, clue) if clue is not None else None),
     )
-    audit.log(db, now, who.code, "consultation_created", cid, offices=(who.office,), detail={"topic": topic})
+    audit.log(db, now, who.code, "consultation_created", cid, offices=(who.office,),
+              detail={"topic": topic, "clue_kept": clue is not None})
     return issue_result(load(db, cid), key)
 
 
@@ -91,6 +94,7 @@ def revise(db, who, now, data, key, request):
                card_issued=?,card_generation=? WHERE code=?""",
         (topic, identity.hash_token(new_card), now + CARD_LIFETIME, now, generation, cid),
     )
+    reissues.void_pending(db, now, cid, "consultation_revised")
     audit.log(db, now, who.code, "consultation_revised", cid, offices=(who.office,), detail={"topic": topic})
     return issue_result(load(db, cid), key)
 
@@ -103,6 +107,7 @@ def discard(db, who, now, data):
         stale("consultation_final", "只有未认领的咨询可撤回")
     identity.require_fresh(db, who, now)
     db.execute("UPDATE consultations SET state='discarded',card_hash=NULL WHERE code=?", (row["code"],))
+    reissues.void_pending(db, now, row["code"], "consultation_discarded")
     audit.log(db, now, who.code, "consultation_discarded", row["code"], offices=(who.office,))
     return {"consultation": row["code"], "state": "discarded"}
 
@@ -115,6 +120,12 @@ def claim(db, who, now, data):
     row = load(db, data["consultation"])
     verify_card(row, now, data["claim_card"])
     identity.office(db, row["booth"])
+    binding = db.execute(
+        "SELECT * FROM reissues WHERE consultation=? AND state='issued' ORDER BY issued_at DESC, code LIMIT 1",
+        (row["code"],),
+    ).fetchone()
+    if binding is not None and binding["applicant"] != who.code:
+        forbidden()
     db.execute(
         """INSERT INTO cases(code,owner,office,topic,state,created,changed)
            VALUES(?,?,?,?,'collecting',?,?)""",
@@ -125,6 +136,7 @@ def claim(db, who, now, data):
            WHERE code=? AND state='open'""",
         (who.code, now, row["code"]),
     )
+    reissues.void_pending(db, now, row["code"], "consultation_claimed")
     audit.log(db, now, who.code, "consultation_claimed", row["code"], cid=row["code"], offices=(row["booth"],))
     return {"case": row["code"], "state": "collecting", "version": 1, "topic": row["topic"]}
 

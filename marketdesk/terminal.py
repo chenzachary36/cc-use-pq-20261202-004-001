@@ -119,6 +119,7 @@ def options():
     card.add_argument("consultation")
     card.add_argument("topic")
     card.add_argument("output", type=Path)
+    card.add_argument("--clue", type=Path, help="居民独立保管的核对线索文件（独占 JSON，含 clue 字段）")
     adjust = modes.add_parser("replace-card", help="用原卡更正咨询，并另存新卡")
     adjust.add_argument("request")
     adjust.add_argument("card", type=Path)
@@ -127,6 +128,26 @@ def options():
     claim = modes.add_parser("claim-card", help="从本机卡片认领一次咨询")
     claim.add_argument("request")
     claim.add_argument("card", type=Path)
+    reissue = modes.add_parser("request-reissue", help="凭核对线索为未认领咨询申请补领")
+    reissue.add_argument("request")
+    reissue.add_argument("reissue")
+    reissue.add_argument("consultation")
+    reissue.add_argument("clue", type=Path)
+    modes.add_parser("withdraw-reissue", help="撤回本人在办的补领申请").add_argument("reissue")
+    modes.add_parser("view-reissue", help="查看本人的补领办理结果").add_argument("reissue")
+    modes.add_parser("list-reissues", help="查看本人的补领办理历史")
+    modes.add_parser("booth-reissue-queue", help="本摊位待核对的补领清单")
+    modes.add_parser("review-reissue-queue", help="本片区跨机构待复核的补领清单")
+    confirm = modes.add_parser("confirm-reissue-booth", help="原摊位经办人核对原咨询")
+    confirm.add_argument("request")
+    confirm.add_argument("reissue")
+    review = modes.add_parser("confirm-reissue-review", help="同片区另一机构经办人独立复核并出卡")
+    review.add_argument("request")
+    review.add_argument("reissue")
+    pickup = modes.add_parser("collect-reissue-card", help="领取仅本人可用的补发卡片到独占文件")
+    pickup.add_argument("request")
+    pickup.add_argument("reissue")
+    pickup.add_argument("output", type=Path)
     transfer = modes.add_parser("save-evidence", help="将签章核验文件写入独占路径")
     transfer.add_argument("action", choices=("view-certificate", "export-audit"))
     transfer.add_argument("request")
@@ -170,9 +191,12 @@ def terminal(args):
     if args.mode == "print-card":
         if args.output.exists() or args.output.is_symlink():
             refuse("file_exists", "卡片输出文件已经存在", 409)
-        result = client.call("record-consultation", args.request, {
-            "code": args.consultation, "topic": args.topic,
-        })
+        body = {"code": args.consultation, "topic": args.topic}
+        if args.clue is not None:
+            clue_doc = files.read_document(args.clue, maximum=4096)
+            fields(clue_doc, ("clue",))
+            body["clue"] = clue_doc["clue"]
+        result = client.call("record-consultation", args.request, body)
         files.write_document(args.output, result)
         return {"consultation": result["consultation"], "expires": result["card_until"], "path": str(args.output)}
     if args.mode == "replace-card":
@@ -189,6 +213,33 @@ def terminal(args):
         return client.call("claim-consultation", args.request, {
             "consultation": card["consultation"], "claim_card": card["claim_card"],
         })
+    if args.mode == "request-reissue":
+        clue_doc = files.read_document(args.clue, maximum=4096)
+        fields(clue_doc, ("clue",))
+        return client.call("request-reissue", args.request, {
+            "reissue": args.reissue, "consultation": args.consultation, "clue": clue_doc["clue"],
+        })
+    if args.mode == "withdraw-reissue":
+        return client.call("withdraw-reissue", "withdraw-" + secrets.token_hex(8), {"reissue": args.reissue})
+    if args.mode == "view-reissue":
+        return client.call("view-reissue", "view-" + secrets.token_hex(8), {"reissue": args.reissue})
+    if args.mode == "list-reissues":
+        return client.call("list-reissues", "list-" + secrets.token_hex(8), {})
+    if args.mode == "booth-reissue-queue":
+        return client.call("booth-reissue-queue", "booth-queue-" + secrets.token_hex(8), {})
+    if args.mode == "review-reissue-queue":
+        return client.call("review-reissue-queue", "review-queue-" + secrets.token_hex(8), {})
+    if args.mode == "confirm-reissue-booth":
+        return client.call("confirm-reissue-booth", args.request, {"reissue": args.reissue})
+    if args.mode == "confirm-reissue-review":
+        return client.call("confirm-reissue-review", args.request, {"reissue": args.reissue})
+    if args.mode == "collect-reissue-card":
+        if args.output.exists() or args.output.is_symlink():
+            refuse("file_exists", "卡片输出文件已经存在", 409)
+        result = client.call("collect-reissue-card", args.request, {"reissue": args.reissue})
+        files.write_document(args.output, result)
+        return {"consultation": result["consultation"], "reissue": result["reissue"],
+                "generation": result["generation"], "path": str(args.output)}
     if args.mode == "save-evidence":
         if args.output.exists() or args.output.is_symlink():
             refuse("file_exists", "证据输出已经存在", 409)
@@ -207,8 +258,9 @@ def terminal(args):
             data = parse(files.limited(sys.stdin.buffer, REQUEST_LIMIT))
         else:
             data = files.read_document(args.document, maximum=REQUEST_LIMIT)
-        if args.action in {"record-consultation", "revise-consultation"}:
-            refuse("private_output_required", "卡片需通过私用文件输出")
+        if args.action in {"record-consultation", "revise-consultation", "request-reissue",
+                           "collect-reissue-card"}:
+            refuse("private_output_required", "卡片或核对线索需通过私用文件输出")
         return client.call(args.action, args.request, data)
     raise RuntimeError("未知本机业务操作")
 

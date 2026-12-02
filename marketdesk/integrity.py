@@ -5,6 +5,9 @@ import json
 from . import audit, certificates, consultations, identity, materials
 from .contracts import CHECKLISTS, HEX
 
+REISSUE_PENDING = ("awaiting_booth", "awaiting_review")
+REISSUE_TERMINAL = ("issued", "superseded", "withdrawn", "expired")
+
 
 def scan_permits(db):
     for grant in db.execute("SELECT * FROM permissions ORDER BY code"):
@@ -84,7 +87,7 @@ def inspect(db, key):
     references = db.execute("PRAGMA foreign_key_check").fetchone() is None
     failures = []
     checks = () if not physical or not references else (
-        scan_cases(db, key), scan_card_updates(db), scan_versions(db),
+        scan_cases(db, key), scan_card_updates(db), scan_reissues(db), scan_versions(db),
         scan_permits(db), scan_certificates(db, key),
     )
     for section in checks:
@@ -95,7 +98,7 @@ def inspect(db, key):
         if len(failures) >= 40:
             break
     counts = {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in
-              ("consultations", "cases", "permissions", "findings", "certificates")}
+              ("consultations", "reissues", "cases", "permissions", "findings", "certificates")}
     return {"ok": physical and references and chain["valid"] and not failures, "audit": chain,
             "database": physical, "references": references, "issues": failures, "counts": counts}
 
@@ -106,9 +109,13 @@ def scan_card_updates(db):
             """SELECT c.* FROM card_updates c WHERE c.consultation=? ORDER BY c.generation""",
             (consultation["code"],),
         ))
-        if consultation["card_generation"] != consultation["topic_revision"]:
+        reissue_count = db.execute(
+            "SELECT count(*) FROM reissues WHERE consultation=? AND state='issued'",
+            (consultation["code"],),
+        ).fetchone()[0]
+        if consultation["card_generation"] != consultation["topic_revision"] + reissue_count:
             yield "card_topic_revision", consultation["code"]
-        if len(history) != consultation["card_generation"] - 1:
+        if len(history) != consultation["topic_revision"] - 1:
             yield "card_history_size", consultation["code"]
         for generation, row in enumerate(history, 2):
             if row["generation"] != generation or not HEX.fullmatch(row["previous_card_hash"]):
@@ -116,6 +123,59 @@ def scan_card_updates(db):
                 break
         if history and history[-1]["topic"] != consultation["topic"]:
             yield "card_history_topic", consultation["code"]
+
+
+def scan_reissues(db):
+    for row in db.execute("SELECT * FROM reissues ORDER BY code"):
+        consult = db.execute("SELECT * FROM consultations WHERE code=?", (row["consultation"],)).fetchone()
+        if consult is None:
+            yield "reissue_consultation", row["code"]
+            continue
+        booth = db.execute("SELECT * FROM offices WHERE code=?", (row["booth"],)).fetchone()
+        if booth is None or booth["code"] != consult["booth"]:
+            yield "reissue_booth", row["code"]
+        if row["area"] != booth["area"]:
+            yield "reissue_area", row["code"]
+        if row["card_generation"] < 1 or row["card_generation"] > consult["card_generation"]:
+            yield "reissue_generation", row["code"]
+        if row["state"] in REISSUE_PENDING:
+            if consult["state"] != "open":
+                yield "reissue_pending_state", row["code"]
+            if row["expires"] <= row["created"]:
+                yield "reissue_window", row["code"]
+            if row["state"] == "awaiting_review" and (row["booth_checker"] is None or row["booth_checked_at"] is None):
+                yield "reissue_booth_proof", row["code"]
+            if row["state"] == "awaiting_booth" and row["booth_checker"] is not None:
+                yield "reissue_booth_proof", row["code"]
+        if row["state"] == "issued":
+            if consult["card_generation"] <= row["card_generation"]:
+                yield "reissue_issued_generation", row["code"]
+            if row["reviewer"] is None or row["review_office"] in (None, row["booth"]) or row["issued_at"] is None:
+                yield "reissue_review_proof", row["code"]
+            review_office = db.execute("SELECT * FROM offices WHERE code=?", (row["review_office"],)).fetchone()
+            if review_office is None or review_office["area"] != row["area"]:
+                yield "reissue_review_office", row["code"]
+            if row["collected_at"] is not None and row["collected_at"] < row["issued_at"]:
+                yield "reissue_collected", row["code"]
+        if row["state"] in REISSUE_TERMINAL and row["ended"] is None and row["state"] != "issued":
+            yield "reissue_ended", row["code"]
+    for consult in db.execute("SELECT code FROM consultations ORDER BY code"):
+        pending = db.execute(
+            "SELECT applicant,count(*) FROM reissues WHERE consultation=? AND state IN (?,?) GROUP BY applicant",
+            (consult["code"], *REISSUE_PENDING),
+        ).fetchall()
+        if any(item[1] > 1 for item in pending):
+            yield "reissue_open_uniqueness", consult["code"]
+        latest = db.execute(
+            "SELECT card_generation FROM reissues WHERE consultation=? AND state='issued' ORDER BY card_generation DESC LIMIT 1",
+            (consult["code"],),
+        ).fetchone()
+        if latest is not None:
+            current = db.execute(
+                "SELECT state,card_generation FROM consultations WHERE code=?", (consult["code"],),
+            ).fetchone()
+            if current["state"] == "open" and current["card_generation"] != latest["card_generation"] + 1:
+                yield "reissue_latest_generation", consult["code"]
 
 
 def scan_versions(db):
